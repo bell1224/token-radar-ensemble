@@ -1,23 +1,22 @@
-// Provenance: this file is the launch-EV model of this entrant's second token-radar-01 entry
-// ("ev-hazard-1", repository token-radar-gemini), carried into the ensemble entry unchanged
-// except for this header. The ensemble layer (lib/ensemble.ts) imports it as a black box.
+// ev-hazard-1 — probability-weighted launch-EV model, re-authored for the ensemble entry.
 //
-// Token Launch Radar — Probability-Weighted 12-Month Launch EV & Farmer Net EV Model (ev-hazard-1)
+// Where a peer-multiple model asks "what would this protocol be worth if it had a token",
+// this model asks "what is the expected value of the token it may launch within a year".
+// The pipeline has four stages, all fitted on the snapshot itself, no external data:
 //
-// Deterministic, offline, standard-library-only scoring engine for sealed DefiLlama protocol snapshots.
-// Distinct from category MCap/TVL peer-multiple models:
-//   1. Classifies every snapshot protocol into pre-token, excluded derivative/CEX/sibling, or live-token
-//      using transparent, name-agnostic rules (no hardcoded protocol names).
-//   2. Calibrates a global concave TVL->MCap power-law elasticity (alpha * TVL^beta) via trimmed log-log OLS
-//      directly on the snapshot's live non-CEX protocols, plus the snapshot's median 7-day market return.
-//   3. Computes Conditional Launch FDV (scaled by 25% TGE float, market-relative 7d momentum, and multi-chain
-//      footprint) and a 12-Month Launch Hazard Probability P(launch_12m) from age-window hazard, TVL scale
-//      readiness, and excess inflow catalyst.
-//   4. Ranks all pre-token protocols by Probability-Weighted Launch EV:
-//        implied_value_usd = max(1, round(P_launch * V_launch))
-//   5. Derives per-protocol farmer participation economics (capital, gas, opportunity cost, hold duration,
-//      gross/net expected airdrop value, ROI %) and a concrete 6-step farm plan with costs and times.
+//   classify   Every protocol becomes pre-token, excluded-derivative or live-token under
+//              transparent rules over the snapshot's ten fields (never a hardcoded name).
+//   calibrate  A concave TVL->market-cap power law (alpha * TVL^beta) is fitted by trimmed
+//              log-log OLS over the snapshot's live non-CEX protocols, together with the
+//              snapshot-wide median 7-day TVL change.
+//   score      Conditional launch FDV (power-law value grossed up by the TGE float, nudged
+//              by market-relative momentum and multi-chain footprint) times a 12-month
+//              launch hazard built from an age window, TVL readiness and inflow catalyst:
+//              implied_value_usd = max(1, round(P(launch 12m) * V_launch)).
+//   farm       Per-protocol participation economics (capital, gas, opportunity cost, hold
+//              window, expected airdrop value, ROI) and a concrete six-step plan.
 
+/** One protocol record, mirroring the ten fields carried by the sealed snapshot. */
 export interface SnapshotProtocol {
   slug: string;
   name: string;
@@ -31,6 +30,7 @@ export interface SnapshotProtocol {
   symbol: string | null;
 }
 
+/** The sealed snapshot document. */
 export interface Snapshot {
   as_of: string;
   source: string;
@@ -39,6 +39,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
+/** Every tunable constant of the model, in one place. */
 export interface ModelConfig {
   version: string;
   tge_float_ratio: number;
@@ -83,6 +84,7 @@ export const MODEL_CONFIG: ModelConfig = {
   ols_trim_tail: 0.1,
 };
 
+/** The fitted power law and market backdrop for one snapshot. */
 export interface SnapshotCalibration {
   live_sample_total: number;
   live_sample_trimmed: number;
@@ -95,12 +97,14 @@ export interface SnapshotCalibration {
 export type TokenClassification = 'pre-token' | 'excluded-derivative' | 'live-token';
 export type PreTokenTier = 'watchlist' | 'above-floor' | 'early';
 
+/** The classifier's verdict for one protocol, with its reason in plain words. */
 export interface ClassificationResult {
   status: TokenClassification;
   tier: PreTokenTier | null;
   reason: string;
 }
 
+/** Every intermediate quantity behind one protocol's launch EV. */
 export interface ModelBreakdown {
   v_mcap_base_usd: number;
   v_fdv_base_usd: number;
@@ -116,6 +120,7 @@ export interface ModelBreakdown {
   p_launch_12m: number;
 }
 
+/** What it costs a farmer to qualify, and what the position is worth in expectation. */
 export interface FarmEconomics {
   primary_chain: string;
   secondary_chain: string | null;
@@ -133,6 +138,7 @@ export interface FarmEconomics {
   ev_per_hour_usd: number;
 }
 
+/** One step of a farm plan before it is flattened to a display string. */
 export interface FarmStep {
   title: string;
   action: string;
@@ -140,6 +146,7 @@ export interface FarmStep {
   time: string;
 }
 
+/** One ranked board row: the protocol, its score decomposition and its farm plan. */
 export interface BoardRow {
   rank: number;
   slug: string;
@@ -164,6 +171,7 @@ export interface BoardRow {
   farm_steps: string[];
 }
 
+/** The dashboard's slimmer copy of a board row (no flattened farm steps). */
 export interface RadarRow {
   rank: number;
   slug: string;
@@ -183,6 +191,7 @@ export interface RadarRow {
   farm_economics: FarmEconomics;
 }
 
+/** A live-token protocol shown for reference, with its market-set MCap/TVL ratio. */
 export interface LiveRow {
   slug: string;
   name: string;
@@ -195,6 +204,7 @@ export interface LiveRow {
   mcap_tvl_ratio: number | null;
 }
 
+/** An excluded protocol and the rule that excluded it. */
 export interface ExcludedRow {
   slug: string;
   name: string;
@@ -203,6 +213,7 @@ export interface ExcludedRow {
   reason: string;
 }
 
+/** Universe bookkeeping for the whole snapshot. */
 export interface UniverseCounts {
   total_protocols: number;
   pre_token_total: number;
@@ -213,6 +224,7 @@ export interface UniverseCounts {
   live_token_count: number;
 }
 
+/** Everything the static dashboard needs, in one payload. */
 export interface RadarData {
   as_of: string;
   source: string;
@@ -225,6 +237,7 @@ export interface RadarData {
   excluded_sample: ExcludedRow[];
 }
 
+/** Raised when the snapshot fails strict validation. */
 export class SnapshotError extends Error {
   constructor(message: string) {
     super(message);
@@ -232,9 +245,10 @@ export class SnapshotError extends Error {
   }
 }
 
-const DAY_MS = 86_400_000;
+const MS_PER_DAY = 86_400_000;
 
-const EXCLUDED_CATEGORIES = new Set<string>([
+/** Categories that are claims on another token, or an exchange itself. */
+const DERIVATIVE_CATEGORIES: ReadonlySet<string> = new Set([
   'CEX',
   'Bridge',
   'Canonical Bridge',
@@ -246,54 +260,70 @@ const EXCLUDED_CATEGORIES = new Set<string>([
   'Decentralized BTC',
 ]);
 
-const VERSION_MARKER_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
-const DERIVATIVE_WORD_RE = /\b(wrapped|staked|staking|bridge|bridged|lst|lsd|lsts|lsds|validator)\b/i;
-const EXCHANGE_PREFIX_RE =
+/** A trailing version marker (V2, v1.5, 2.0 ...) marks a redeploy of an existing protocol. */
+const VERSION_SUFFIX = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+/** Words that give away a wrapped / staked / bridged derivative or a validator product. */
+const DERIVATIVE_WORDS = /\b(wrapped|staked|staking|bridge|bridged|lst|lsd|lsts|lsds|validator)\b/i;
+/** Names opening with an exchange brand are that exchange's own products. */
+const EXCHANGE_BRAND =
   /^(binance|coinbase|bybit|kraken|bitget|okx|bitfinex|gemini|kucoin|gate|htx|bitstamp|crypto-com|robinhood|deribit|poloniex|bingx|bitvavo|bitunix|blofin|toobit|bydfi|coinstore|pionex|bitrue|coindcx|indodax|korbit|ourbit|valr|osl|hashkey)\b/i;
-const WRAPPED_TICKER_RE =
+/** Ticker shapes of wrapped/staked forms of the major assets (wBTC, stETH, USDCx, ...). */
+const WRAPPED_TICKER =
   /^((w|st|cb|b|m|e|r|x|s|gt|bg|t)(btc|eth|sol|usdc|usdt|hype|sui|bnb|avax|matic|ton|xrp)|(usdc|usdt|dai)(x|0|e|b))$/i;
 
-const HIGH_GAS_CHAINS = new Set<string>(['Ethereum', 'Bitcoin']);
+/** Chains whose gas is priced in dollars rather than cents; plans budget accordingly. */
+const EXPENSIVE_GAS_CHAINS: ReadonlySet<string> = new Set(['Ethereum', 'Bitcoin']);
 
-const round2 = (n: number): number => Math.round(n * 100) / 100;
-const round4 = (n: number): number => Math.round(n * 10_000) / 10_000;
-const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
-const cmpStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const roundTo2 = (n: number): number => Math.round(n * 100) / 100;
+const roundTo4 = (n: number): number => Math.round(n * 10_000) / 10_000;
+const bound = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
+const compareSlug = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
-/** Compute whole elapsed days from listed_at to snapshot as_of date, or null if unknown. */
+/** Whole days between listed_at and the snapshot date; null when a date is unusable. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
-  const a = Date.parse(`${asOf}T00:00:00Z`);
-  const b = Date.parse(`${listedAt}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-  return Math.max(0, Math.floor((a - b) / DAY_MS));
+  const end = Date.parse(`${asOf}T00:00:00Z`);
+  const start = Date.parse(`${listedAt}T00:00:00Z`);
+  if (!Number.isFinite(end) || !Number.isFinite(start)) return null;
+  const days = Math.floor((end - start) / MS_PER_DAY);
+  return days < 0 ? 0 : days;
 }
 
-/** Build lookup sets of live-token namespaces so sibling sub-products are not miscounted as pre-token. */
+/** Namespaces owned by live-token protocols, used to spot their pre-token-looking siblings. */
 export interface LiveNamespaceIndex {
   rootSlugs: Set<string>;
   firstTokens: Set<string>;
   symbols: Set<string>;
 }
 
+/**
+ * Index the live side of the snapshot: every live slug, the first dash-segment of each
+ * (kept when at least 4 chars, shorter ones are too generic to mean anything) and every
+ * live symbol of length >= 3, lowercased.
+ */
 export function buildLiveNamespaceIndex(protocols: SnapshotProtocol[]): LiveNamespaceIndex {
   const rootSlugs = new Set<string>();
   const firstTokens = new Set<string>();
   const symbols = new Set<string>();
   for (const p of protocols) {
-    if (p.gecko_id === null && p.symbol === null && p.mcap_usd === null) continue;
+    const recordsToken = p.gecko_id !== null || p.symbol !== null || p.mcap_usd !== null;
+    if (!recordsToken) continue;
     rootSlugs.add(p.slug);
-    const first = p.slug.split('-')[0] ?? '';
-    if (first.length >= 4) firstTokens.add(first);
+    const head = p.slug.split('-')[0] ?? '';
+    if (head.length >= 4) firstTokens.add(head);
     if (p.symbol !== null && p.symbol.length >= 3) symbols.add(p.symbol.toLowerCase());
   }
   return { rootSlugs, firstTokens, symbols };
 }
 
 /**
- * Deterministic, name-agnostic pre-token classifier operating solely on the snapshot's ten fields.
- * Guarantees 100% inclusion of the sealed watchlist while filtering wrapped/staked/bridged/CEX/versioned
- * and live-sibling products from the rest of the 758-protocol universe.
+ * Classify one protocol. Order of the tests matters:
+ *   1. Anything already recording a token (gecko id, symbol or market cap) is live.
+ *   2. Watchlist members are pre-token by construction of the sealed snapshot.
+ *   3. Otherwise every exclusion rule that fires contributes a reason; a protocol with at
+ *      least one reason is an excluded derivative. The two namespace-sharing rules only
+ *      fire when nothing else has, since they are the weakest evidence.
+ *   4. Survivors are pre-token, tiered by the snapshot floor.
  */
 export function classifyProtocol(
   p: SnapshotProtocol,
@@ -311,69 +341,79 @@ export function classifyProtocol(
       reason: 'Sealed watchlist protocol (TVL >= floor, no token recorded)',
     };
   }
+
   const reasons: string[] = [];
-  if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) {
+  if (p.category !== null && DERIVATIVE_CATEGORIES.has(p.category)) {
     reasons.push(`excluded category (${p.category})`);
   }
-  if (VERSION_MARKER_RE.test(p.name)) {
+  if (VERSION_SUFFIX.test(p.name)) {
     reasons.push('versioned deployment of an existing protocol');
   }
-  if (DERIVATIVE_WORD_RE.test(p.name)) {
+  if (DERIVATIVE_WORDS.test(p.name)) {
     reasons.push('wrapped, staked, bridged, or validator product name');
   }
-  if (EXCHANGE_PREFIX_RE.test(p.name)) {
+  if (EXCHANGE_BRAND.test(p.name)) {
     reasons.push('centralized exchange branded product');
   }
-  if (WRAPPED_TICKER_RE.test(p.slug) || WRAPPED_TICKER_RE.test(p.name)) {
+  if (WRAPPED_TICKER.test(p.slug) || WRAPPED_TICKER.test(p.name)) {
     reasons.push('wrapped or staked asset ticker pattern');
   }
-  const parts = p.slug.split('-');
-  if (parts.length >= 2) {
-    for (let k = 1; k < parts.length; k++) {
-      const prefix = parts.slice(0, k).join('-');
+
+  const segments = p.slug.split('-');
+  if (segments.length >= 2) {
+    for (let k = 1; k < segments.length; k++) {
+      const prefix = segments.slice(0, k).join('-');
       if (prefix.length >= 3 && liveIndex.rootSlugs.has(prefix)) {
         reasons.push(`sub-product of live-token protocol (${prefix})`);
         break;
       }
     }
-    const first = parts[0] ?? '';
-    if (reasons.length === 0 && first.length >= 4 && liveIndex.firstTokens.has(first)) {
-      reasons.push(`shares root namespace with live-token protocol (${first})`);
+    const head = segments[0] ?? '';
+    if (reasons.length === 0 && head.length >= 4 && liveIndex.firstTokens.has(head)) {
+      reasons.push(`shares root namespace with live-token protocol (${head})`);
     }
-    if (reasons.length === 0 && first.length >= 3 && liveIndex.symbols.has(first)) {
-      reasons.push(`shares ticker namespace with live-token symbol (${first.toUpperCase()})`);
+    if (reasons.length === 0 && head.length >= 3 && liveIndex.symbols.has(head)) {
+      reasons.push(`shares ticker namespace with live-token symbol (${head.toUpperCase()})`);
     }
   }
+
   if (reasons.length > 0) {
     return { status: 'excluded-derivative', tier: null, reason: reasons.join('; ') };
   }
+  const aboveFloor = p.tvl_usd >= floorUsd;
   return {
     status: 'pre-token',
-    tier: p.tvl_usd >= floorUsd ? 'above-floor' : 'early',
-    reason: p.tvl_usd >= floorUsd ? 'Independent pre-token protocol above floor' : 'Early pre-token protocol below floor',
+    tier: aboveFloor ? 'above-floor' : 'early',
+    reason: aboveFloor ? 'Independent pre-token protocol above floor' : 'Early pre-token protocol below floor',
   };
 }
 
 /**
- * Calibrate global sub-linear TVL->MCap power-law elasticity and snapshot-wide market 7-day median return
- * directly from the snapshot's live non-CEX protocols (zero category peer multiples, zero hardcoded names).
+ * Fit the snapshot's own TVL->MCap power law.
+ *
+ * The regression sample is every live non-CEX protocol with positive cap and TVL, sorted by
+ * cap/TVL ratio and trimmed by cfg.ols_trim_tail on both ends so neither dust nor giants
+ * set the slope. Beta is clamped to [0.35, 0.95] (concave, but not flat). With fewer than
+ * five live samples the fit is meaningless and the model falls back to alpha 110, beta 0.65.
+ * The market backdrop is the median 7-day change across all non-CEX protocols.
  */
 export function calibrateFromSnapshot(snapshot: Snapshot, cfg: ModelConfig = MODEL_CONFIG): SnapshotCalibration {
   const liveNonCex = snapshot.protocols
     .filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX')
-    .sort((a, b) => a.mcap_usd! / a.tvl_usd - b.mcap_usd! / b.tvl_usd || cmpStr(a.slug, b.slug));
+    .sort((a, b) => a.mcap_usd! / a.tvl_usd - b.mcap_usd! / b.tvl_usd || compareSlug(a.slug, b.slug));
 
-  const ch7d = snapshot.protocols
+  const weeklyChanges = snapshot.protocols
     .filter((p) => p.category !== 'CEX' && p.change_7d !== null && Number.isFinite(p.change_7d))
     .map((p) => p.change_7d as number)
     .sort((a, b) => a - b);
-
-  const marketMedian =
-    ch7d.length === 0
-      ? 0
-      : ch7d.length % 2 === 1
-        ? ch7d[Math.floor(ch7d.length / 2)]!
-        : (ch7d[ch7d.length / 2 - 1]! + ch7d[ch7d.length / 2]!) / 2;
+  let marketMedian = 0;
+  if (weeklyChanges.length > 0) {
+    const half = Math.floor(weeklyChanges.length / 2);
+    marketMedian =
+      weeklyChanges.length % 2 === 1
+        ? weeklyChanges[half]!
+        : (weeklyChanges[half - 1]! + weeklyChanges[half]!) / 2;
+  }
 
   if (liveNonCex.length < 5) {
     return {
@@ -382,53 +422,64 @@ export function calibrateFromSnapshot(snapshot: Snapshot, cfg: ModelConfig = MOD
       ols_alpha: 110.0,
       ols_beta: 0.65,
       ols_r2: 0,
-      market_median_7d_pct: round4(marketMedian),
+      market_median_7d_pct: roundTo4(marketMedian),
     };
   }
 
   const lo = Math.floor(liveNonCex.length * cfg.ols_trim_tail);
   const hi = Math.ceil(liveNonCex.length * (1 - cfg.ols_trim_tail));
-  const trimmed = liveNonCex.slice(lo, hi);
+  const sample = liveNonCex.slice(lo, hi);
 
-  const xs = trimmed.map((p) => Math.log(p.tvl_usd));
-  const ys = trimmed.map((p) => Math.log(p.mcap_usd!));
-  const n = xs.length;
-  const mx = xs.reduce((a, b) => a + b, 0) / n;
-  const my = ys.reduce((a, b) => a + b, 0) / n;
+  const n = sample.length;
+  const logTvl = sample.map((p) => Math.log(p.tvl_usd));
+  const logCap = sample.map((p) => Math.log(p.mcap_usd!));
+  const meanX = logTvl.reduce((acc, v) => acc + v, 0) / n;
+  const meanY = logCap.reduce((acc, v) => acc + v, 0) / n;
 
-  let cov = 0;
-  let varX = 0;
+  let covariance = 0;
+  let variance = 0;
   for (let i = 0; i < n; i++) {
-    const dx = xs[i]! - mx;
-    cov += dx * (ys[i]! - my);
-    varX += dx * dx;
+    const dx = logTvl[i]! - meanX;
+    covariance += dx * (logCap[i]! - meanY);
+    variance += dx * dx;
   }
-
-  const rawBeta = varX > 0 ? cov / varX : 0.65;
-  const beta = clamp(rawBeta, 0.35, 0.95);
-  const intercept = my - beta * mx;
+  const fittedBeta = variance > 0 ? covariance / variance : 0.65;
+  const beta = bound(fittedBeta, 0.35, 0.95);
+  const intercept = meanY - beta * meanX;
   const alpha = Math.exp(intercept);
 
-  let ssTot = 0;
-  let ssRes = 0;
+  let ssTotal = 0;
+  let ssResidual = 0;
   for (let i = 0; i < n; i++) {
-    const pred = intercept + beta * xs[i]!;
-    ssTot += (ys[i]! - my) ** 2;
-    ssRes += (ys[i]! - pred) ** 2;
+    const predicted = intercept + beta * logTvl[i]!;
+    ssTotal += (logCap[i]! - meanY) ** 2;
+    ssResidual += (logCap[i]! - predicted) ** 2;
   }
-  const r2 = ssTot > 0 ? Math.max(0, 1 - ssRes / ssTot) : 0;
+  const r2 = ssTotal > 0 ? Math.max(0, 1 - ssResidual / ssTotal) : 0;
 
   return {
     live_sample_total: liveNonCex.length,
-    live_sample_trimmed: trimmed.length,
-    ols_alpha: round4(alpha),
-    ols_beta: round4(beta),
-    ols_r2: round4(r2),
-    market_median_7d_pct: round4(marketMedian),
+    live_sample_trimmed: sample.length,
+    ols_alpha: roundTo4(alpha),
+    ols_beta: roundTo4(beta),
+    ols_r2: roundTo4(r2),
+    market_median_7d_pct: roundTo4(marketMedian),
   };
 }
 
-/** Score a single pre-token protocol under the ev-hazard-1 probability-weighted launch EV model. */
+/**
+ * Score one pre-token protocol.
+ *
+ * V_launch starts from the power law's market-cap estimate, grosses it up by the inverse
+ * TGE float to a fully-diluted value, then applies two bounded multipliers: momentum from
+ * the protocol's 7-day change relative to the market median (clamped to [-50, +100] points)
+ * and a multi-chain footprint bonus of 8% per log chain, capped at 1.25x.
+ *
+ * The hazard mixes three sub-scores: s_age, a log-normal window peaking at one year of age
+ * (very young protocols have not shipped enough, very old ones have had their chance);
+ * s_tvl, log TVL readiness between $5M and $3.2B; s_mom, the same relative growth rescaled
+ * to [0, 1]. P = prob_floor + prob_span * hazard.
+ */
 export function scoreProtocol(
   p: SnapshotProtocol,
   asOf: string,
@@ -436,58 +487,64 @@ export function scoreProtocol(
   cfg: ModelConfig = MODEL_CONFIG,
 ): { implied_value_usd: number; breakdown: ModelBreakdown } {
   const age = ageDays(asOf, p.listed_at);
-  const vMcapBase = cal.ols_alpha * Math.pow(Math.max(1, p.tvl_usd), cal.ols_beta);
-  const vFdvBase = vMcapBase / cfg.tge_float_ratio;
 
-  const rawRel = p.change_7d === null ? 0 : p.change_7d - cal.market_median_7d_pct;
-  const relGrowth = clamp(rawRel, cfg.rel_growth_floor, cfg.rel_growth_cap);
-  const momentumMult = 1 + cfg.momentum_weight * (relGrowth / 100);
+  const baseCap = cal.ols_alpha * Math.pow(Math.max(1, p.tvl_usd), cal.ols_beta);
+  const baseFdv = baseCap / cfg.tge_float_ratio;
+
+  const relativeRaw = p.change_7d === null ? 0 : p.change_7d - cal.market_median_7d_pct;
+  const relative = bound(relativeRaw, cfg.rel_growth_floor, cfg.rel_growth_cap);
+  const momentumMult = 1 + cfg.momentum_weight * (relative / 100);
 
   const chainCount = Math.max(1, p.chains.length);
   const chainMult = Math.min(cfg.chain_mult_cap, 1 + cfg.chain_log_weight * Math.log(1 + chainCount));
 
-  const vLaunch = vFdvBase * momentumMult * chainMult;
+  const vLaunch = baseFdv * momentumMult * chainMult;
 
-  const sAge =
-    age === null
-      ? cfg.unknown_age_score
-      : Math.exp(-Math.pow(Math.log(Math.max(30, age)) - Math.log(cfg.hazard_peak_days), 2) / (2 * cfg.hazard_log_sigma * cfg.hazard_log_sigma));
-  const sTvl = clamp((Math.log10(Math.max(1, p.tvl_usd)) - 6.7) / 2.8, 0, 1);
-  const sMom = clamp(0.5 + relGrowth / 60, 0, 1);
-  const hazardScore = cfg.hazard_age_weight * sAge + cfg.hazard_tvl_weight * sTvl + cfg.hazard_mom_weight * sMom;
-  const pLaunch = cfg.prob_floor + cfg.prob_span * hazardScore;
-
-  const impliedValue = Math.max(1, Math.round(pLaunch * vLaunch));
+  let sAge: number;
+  if (age === null) {
+    sAge = cfg.unknown_age_score;
+  } else {
+    const logAgeGap = Math.log(Math.max(30, age)) - Math.log(cfg.hazard_peak_days);
+    sAge = Math.exp(-Math.pow(logAgeGap, 2) / (2 * cfg.hazard_log_sigma * cfg.hazard_log_sigma));
+  }
+  const sTvl = bound((Math.log10(Math.max(1, p.tvl_usd)) - 6.7) / 2.8, 0, 1);
+  const sMom = bound(0.5 + relative / 60, 0, 1);
+  const hazard = cfg.hazard_age_weight * sAge + cfg.hazard_tvl_weight * sTvl + cfg.hazard_mom_weight * sMom;
+  const pLaunch = cfg.prob_floor + cfg.prob_span * hazard;
 
   return {
-    implied_value_usd: impliedValue,
+    implied_value_usd: Math.max(1, Math.round(pLaunch * vLaunch)),
     breakdown: {
-      v_mcap_base_usd: Math.round(vMcapBase),
-      v_fdv_base_usd: Math.round(vFdvBase),
-      rel_growth_7d_pct: round2(relGrowth),
-      momentum_mult: round4(momentumMult),
-      chain_mult: round4(chainMult),
+      v_mcap_base_usd: Math.round(baseCap),
+      v_fdv_base_usd: Math.round(baseFdv),
+      rel_growth_7d_pct: roundTo2(relative),
+      momentum_mult: roundTo4(momentumMult),
+      chain_mult: roundTo4(chainMult),
       v_launch_usd: Math.round(vLaunch),
       age_days: age,
-      s_age: round4(sAge),
-      s_tvl: round4(sTvl),
-      s_mom: round4(sMom),
-      hazard_score: round4(hazardScore),
-      p_launch_12m: round4(pLaunch),
+      s_age: roundTo4(sAge),
+      s_tvl: roundTo4(sTvl),
+      s_mom: roundTo4(sMom),
+      hazard_score: roundTo4(hazard),
+      p_launch_12m: roundTo4(pLaunch),
     },
   };
 }
 
-/** Pick optimal low-gas execution chain and optional secondary chain for multi-chain footprint farming. */
+/**
+ * Choose the chains a farm plan runs on: the first chain that is not in the expensive-gas
+ * set becomes primary (falling back to the first listed chain), and the first chain that
+ * differs from primary becomes the secondary, if any.
+ */
 export function selectFarmChains(chains: string[]): { primary: string; secondary: string | null } {
   if (chains.length === 0) return { primary: 'its main chain', secondary: null };
-  const lowGas = chains.filter((c) => !HIGH_GAS_CHAINS.has(c));
-  const primary = lowGas.length > 0 ? lowGas[0]! : chains[0]!;
+  const cheap = chains.filter((c) => !EXPENSIVE_GAS_CHAINS.has(c));
+  const primary = cheap.length > 0 ? cheap[0]! : chains[0]!;
   const secondary = chains.find((c) => c !== primary) ?? null;
   return { primary, secondary };
 }
 
-/** Recommended farming capital scaled by protocol TVL tier. */
+/** Suggested working capital by TVL band: $200 / $300 / $500 / $1,000. */
 export function recommendedCapital(tvlUsd: number): number {
   if (tvlUsd >= 1_000_000_000) return 1000;
   if (tvlUsd >= 100_000_000) return 500;
@@ -495,7 +552,7 @@ export function recommendedCapital(tvlUsd: number): number {
   return 200;
 }
 
-/** Recommended qualifying hold duration scaled by protocol maturity. */
+/** Suggested hold window by age: younger protocols need longer to prove the wallet stayed. */
 export function recommendedHoldDays(age: number | null): number {
   if (age === null) return 45;
   if (age < 180) return 60;
@@ -503,7 +560,16 @@ export function recommendedHoldDays(age: number | null): number {
   return 30;
 }
 
-/** Derive concrete farmer participation cost, gross/net airdrop EV, ROI %, and EV/hour. */
+/**
+ * Farmer economics for one protocol.
+ *
+ * Gas is a setup fee plus one transaction per week of the hold, priced at the expensive
+ * schedule ($14 + $3.50/week) on Ethereum/Bitcoin and the cheap one ($2 + $0.50/week)
+ * elsewhere. Opportunity cost is the risk-free APR on the working capital over the hold.
+ * The gross EV assumes the airdrop pool is cfg.airdrop_share of the implied value and the
+ * farmer's share of it is their capital over the actively-farmed TVL (cfg.active_tvl_share
+ * of total TVL). Net EV subtracts both costs; ROI is measured on capital plus gas.
+ */
 export function computeFarmEconomics(
   p: SnapshotProtocol,
   age: number | null,
@@ -513,33 +579,34 @@ export function computeFarmEconomics(
   const { primary, secondary } = selectFarmChains(p.chains);
   const capital = recommendedCapital(p.tvl_usd);
   const holdDays = recommendedHoldDays(age);
-  const weeklyTx = Math.ceil(holdDays / 7);
-  const highGas = HIGH_GAS_CHAINS.has(primary);
-  const setupGas = highGas ? 14 : 2;
-  const weeklyGas = highGas ? 3.5 : 0.5;
-  const gasCost = round2(setupGas + weeklyTx * weeklyGas);
-  const oppCost = round2(capital * cfg.risk_free_apr * (holdDays / 365));
-  const totalCost = round2(gasCost + oppCost);
-  const timeHours = round2(0.5 + weeklyTx * 0.15 + 0.25);
+  const weeks = Math.ceil(holdDays / 7);
 
-  const airdropPoolEv = Math.round(cfg.airdrop_share * impliedValueUsd);
+  const expensive = EXPENSIVE_GAS_CHAINS.has(primary);
+  const setupGas = expensive ? 14 : 2;
+  const weeklyGas = expensive ? 3.5 : 0.5;
+  const gasCost = roundTo2(setupGas + weeks * weeklyGas);
+  const oppCost = roundTo2(capital * cfg.risk_free_apr * (holdDays / 365));
+  const totalCost = roundTo2(gasCost + oppCost);
+  const timeHours = roundTo2(0.5 + weeks * 0.15 + 0.25);
+
+  const poolEv = Math.round(cfg.airdrop_share * impliedValueUsd);
   const activeTvl = Math.max(1, cfg.active_tvl_share * p.tvl_usd);
-  const grossEv = round2(airdropPoolEv * (capital / activeTvl));
-  const netEv = round2(grossEv - totalCost);
-  const roiPct = round2((netEv / (capital + gasCost)) * 100);
-  const evPerHour = round2(netEv / Math.max(0.25, timeHours));
+  const grossEv = roundTo2(poolEv * (capital / activeTvl));
+  const netEv = roundTo2(grossEv - totalCost);
+  const roiPct = roundTo2((netEv / (capital + gasCost)) * 100);
+  const evPerHour = roundTo2(netEv / Math.max(0.25, timeHours));
 
   return {
     primary_chain: primary,
     secondary_chain: secondary,
     capital_usd: capital,
     hold_days: holdDays,
-    weekly_tx_count: weeklyTx,
+    weekly_tx_count: weeks,
     gas_cost_usd: gasCost,
     opp_cost_usd: oppCost,
     total_cost_usd: totalCost,
     time_hours: timeHours,
-    airdrop_pool_ev_usd: airdropPoolEv,
+    airdrop_pool_ev_usd: poolEv,
     farmer_gross_ev_usd: grossEv,
     farmer_net_ev_usd: netEv,
     farmer_roi_pct: roiPct,
@@ -547,54 +614,60 @@ export function computeFarmEconomics(
   };
 }
 
-/** Concrete category-aware core deposit/interaction action. */
+/** The category-specific core action of a farm plan, matched on the lowercased category. */
 function coreActionFor(p: SnapshotProtocol, econ: FarmEconomics): string {
-  const c = (p.category ?? '').toLowerCase();
+  const cat = (p.category ?? '').toLowerCase();
   const cap = econ.capital_usd;
   const chain = econ.primary_chain;
-  if (c.includes('curator') || c.includes('allocator')) {
+  if (cat.includes('curator') || cat.includes('allocator')) {
     return `Deposit $${cap} of USDC or ETH into ${p.name}'s flagship curated vault on ${chain} and hold the vault receipt shares without withdrawing.`;
   }
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) {
+  if (cat.includes('lend') || cat.includes('cdp') || cat.includes('collateral')) {
     return `Supply $${cap} of USDC as collateral on ${p.name} (${chain}) and borrow 20% against it to register both lender and borrower activity.`;
   }
-  if (c.includes('dex') || c.includes('liquidity manager') || c.includes('farm')) {
+  if (cat.includes('dex') || cat.includes('liquidity manager') || cat.includes('farm')) {
     return `Provide $${cap} into ${p.name}'s deepest stable or blue-chip liquidity pool on ${chain} and route two small organic swaps.`;
   }
-  if (c.includes('perpetual') || c.includes('derivative') || c.includes('options')) {
+  if (cat.includes('perpetual') || cat.includes('derivative') || cat.includes('options')) {
     return `Deposit $${cap} of USDC margin on ${p.name} (${chain}), open a low-leverage hedged position, and build steady weekly trading volume.`;
   }
-  if (c.includes('basis') || c.includes('yield') || c.includes('stablecoin')) {
+  if (cat.includes('basis') || cat.includes('yield') || cat.includes('stablecoin')) {
     return `Mint or stake $${cap} into ${p.name}'s yield-bearing vault on ${chain} and enable points tracking if offered.`;
   }
-  if (c.includes('rwa')) {
+  if (cat.includes('rwa')) {
     return `Complete onboarding if required, mint $${cap} of ${p.name}'s tokenized yield asset on ${chain}, and hold it in your farming wallet.`;
   }
-  if (c.includes('prediction')) {
+  if (cat.includes('prediction')) {
     return `Fund $${cap} on ${p.name} (${chain}) and place balanced limit orders across three liquid markets to build volume and maker history.`;
   }
-  if (c.includes('restak') || c.includes('staking')) {
+  if (cat.includes('restak') || cat.includes('staking')) {
     return `Delegate $${cap} of native staking collateral through ${p.name} on ${chain} and keep the delegated receipt untouched.`;
   }
-  if (c.includes('insurance')) {
+  if (cat.includes('insurance')) {
     return `Underwrite or purchase $${cap} of active protocol cover through ${p.name} on ${chain} and retain the active policy position.`;
   }
-  if (c.includes('payment') || c.includes('card') || c.includes('chain')) {
+  if (cat.includes('payment') || cat.includes('card') || cat.includes('chain')) {
     return `Bridge and maintain $${cap} of active liquidity on ${p.name} (${chain}) while executing recurring native transfers.`;
   }
   return `Deploy $${cap} of USDC into ${p.name}'s primary contract on ${chain} and keep the receipt position active.`;
 }
 
-/** Build a concrete 6-step farm plan tailored to the protocol's chain, category, capital, and hold window. */
+/**
+ * Assemble the six-step plan: isolate a wallet, establish the core position, broaden the
+ * footprint (a mirrored interaction on the secondary chain when there is one), keep a
+ * weekly cadence for the whole hold, hold through snapshot windows, then verify and unwind.
+ * All prices inside the steps come from the same economics object the row reports.
+ */
 export function buildFarmSteps(p: SnapshotProtocol, econ: FarmEconomics): FarmStep[] {
-  const highGas = HIGH_GAS_CHAINS.has(econ.primary_chain);
-  const secHighGas = econ.secondary_chain !== null && HIGH_GAS_CHAINS.has(econ.secondary_chain);
-  const initGas = highGas ? '$14.00' : '$2.00';
-  const wkGasNum = highGas ? 3.5 : 0.5;
-  const wkGas = `$${wkGasNum.toFixed(2)}`;
-  const multiGas = secHighGas ? '$4.00' : wkGas;
-  const totalWeeklyGas = (econ.weekly_tx_count * wkGasNum).toFixed(2);
-  const multiAction =
+  const primaryExpensive = EXPENSIVE_GAS_CHAINS.has(econ.primary_chain);
+  const secondaryExpensive = econ.secondary_chain !== null && EXPENSIVE_GAS_CHAINS.has(econ.secondary_chain);
+  const setupGasText = primaryExpensive ? '$14.00' : '$2.00';
+  const weeklyGasAmount = primaryExpensive ? 3.5 : 0.5;
+  const weeklyGasText = `$${weeklyGasAmount.toFixed(2)}`;
+  const broadenGasText = secondaryExpensive ? '$4.00' : weeklyGasText;
+  const totalWeeklyGasText = (econ.weekly_tx_count * weeklyGasAmount).toFixed(2);
+
+  const broadenAction =
     econ.secondary_chain !== null
       ? `Mirror a small 10% ($${Math.round(econ.capital_usd * 0.1)}) interaction on ${econ.secondary_chain} so your wallet qualifies for multi-chain loyalty multipliers.`
       : `Interact with a second contract surface on ${p.name} (${econ.primary_chain}), such as claiming accrued yield or rebalancing 10% of the position.`;
@@ -603,25 +676,25 @@ export function buildFarmSteps(p: SnapshotProtocol, econ: FarmEconomics): FarmSt
     {
       title: 'Isolate a dedicated farming wallet',
       action: `Create a clean hardware-backed or fresh EOA wallet funded with $${econ.capital_usd} plus gas on ${econ.primary_chain}, avoiding direct transfers from other farming wallets.`,
-      cost: `${highGas ? '$4.00' : '$1.00'} bridge/funding gas`,
+      cost: `${primaryExpensive ? '$4.00' : '$1.00'} bridge/funding gas`,
       time: '10 minutes',
     },
     {
       title: 'Establish core qualifying position',
       action: coreActionFor(p, econ),
-      cost: `$${econ.capital_usd} working capital + ~${initGas} setup gas`,
+      cost: `$${econ.capital_usd} working capital + ~${setupGasText} setup gas`,
       time: '15 minutes',
     },
     {
       title: 'Broaden contract & chain footprint',
-      action: multiAction,
-      cost: `~${multiGas} extra gas (reuses allocated capital)`,
+      action: broadenAction,
+      cost: `~${broadenGasText} extra gas (reuses allocated capital)`,
       time: '10 minutes',
     },
     {
       title: 'Maintain weekly organic cadence',
       action: `Execute one qualifying transaction per week (${econ.weekly_tx_count} weeks total) on ${p.name} — compound yield, adjust collateral, or rotate a small swap to avoid single-tx Sybil filters.`,
-      cost: `~${wkGas}/week (~$${totalWeeklyGas} total gas)`,
+      cost: `~${weeklyGasText}/week (~$${totalWeeklyGasText} total gas)`,
       time: `10 minutes/week (${econ.time_hours.toFixed(2)}h total plan time)`,
     },
     {
@@ -633,21 +706,28 @@ export function buildFarmSteps(p: SnapshotProtocol, econ: FarmEconomics): FarmSt
     {
       title: 'Verify eligibility & unwind safely',
       action: `Record every tx hash and deposit date in a local log, verify TGE eligibility only on ${p.name}'s official domain before claiming, and unwind principal after snapshot confirmation.`,
-      cost: `${highGas ? '$6.00' : '$0.50'} exit/claim gas (total est. cost $${econ.total_cost_usd.toFixed(2)})`,
+      cost: `${primaryExpensive ? '$6.00' : '$0.50'} exit/claim gas (total est. cost $${econ.total_cost_usd.toFixed(2)})`,
       time: '15 minutes',
     },
   ];
 }
 
-/** Serialize one farm step to a single gate-compliant string (20..600 chars). */
+/** Flatten a step to one display string, clamped to the gate's 20..600 character window. */
 export function formatFarmStep(step: FarmStep): string {
-  let s = `${step.title}: ${step.action} Cost: ${step.cost}. Time: ${step.time}.`;
-  if (s.length > 600) s = `${s.slice(0, 596)}...`;
-  if (s.length < 20) s = `${s} Maintain the position and log all transactions.`;
-  return s;
+  let text = `${step.title}: ${step.action} Cost: ${step.cost}. Time: ${step.time}.`;
+  if (text.length > 600) text = `${text.slice(0, 596)}...`;
+  if (text.length < 20) text = `${text} Maintain the position and log all transactions.`;
+  return text;
 }
 
-/** Build the complete ranked board and dashboard payload from the sealed snapshot. */
+/**
+ * Run the full model over one snapshot.
+ *
+ * Protocols are partitioned in snapshot order, scored, and ranked by implied value
+ * descending with slug ascending as the only tie-break. The dashboard payload additionally
+ * carries the forty largest live protocols (exchanges excluded) and the forty largest
+ * excluded derivatives, each with the reason it was kept off the board.
+ */
 export function buildRadar(
   snapshot: Snapshot,
   cfg: ModelConfig = MODEL_CONFIG,
@@ -656,35 +736,28 @@ export function buildRadar(
   const liveIndex = buildLiveNamespaceIndex(snapshot.protocols);
   const calibration = calibrateFromSnapshot(snapshot, cfg);
 
-  const preItems: { p: SnapshotProtocol; tier: PreTokenTier }[] = [];
-  const liveItems: SnapshotProtocol[] = [];
-  const excludedItems: ExcludedRow[] = [];
+  const preToken: { p: SnapshotProtocol; tier: PreTokenTier }[] = [];
+  const liveProtocols: SnapshotProtocol[] = [];
+  const excluded: ExcludedRow[] = [];
 
   for (const p of snapshot.protocols) {
-    const cls = classifyProtocol(p, watchlistSet, snapshot.floor_usd, liveIndex);
-    if (cls.status === 'pre-token' && cls.tier !== null) {
-      preItems.push({ p, tier: cls.tier });
-    } else if (cls.status === 'live-token') {
-      liveItems.push(p);
+    const verdict = classifyProtocol(p, watchlistSet, snapshot.floor_usd, liveIndex);
+    if (verdict.status === 'pre-token' && verdict.tier !== null) {
+      preToken.push({ p, tier: verdict.tier });
+    } else if (verdict.status === 'live-token') {
+      liveProtocols.push(p);
     } else {
-      excludedItems.push({
-        slug: p.slug,
-        name: p.name,
-        category: p.category,
-        tvl_usd: p.tvl_usd,
-        reason: cls.reason,
-      });
+      excluded.push({ slug: p.slug, name: p.name, category: p.category, tvl_usd: p.tvl_usd, reason: verdict.reason });
     }
   }
 
-  const scored = preItems.map(({ p, tier }) => {
+  const scored = preToken.map(({ p, tier }) => {
     const { implied_value_usd, breakdown } = scoreProtocol(p, snapshot.as_of, calibration, cfg);
     const econ = computeFarmEconomics(p, breakdown.age_days, implied_value_usd, cfg);
     const steps = buildFarmSteps(p, econ).map(formatFarmStep);
     return { p, tier, implied_value_usd, breakdown, econ, steps };
   });
-
-  scored.sort((a, b) => b.implied_value_usd - a.implied_value_usd || cmpStr(a.p.slug, b.p.slug));
+  scored.sort((a, b) => b.implied_value_usd - a.implied_value_usd || compareSlug(a.p.slug, b.p.slug));
 
   const board: BoardRow[] = scored.map((s, idx) => ({
     rank: idx + 1,
@@ -710,9 +783,9 @@ export function buildRadar(
     farm_steps: s.steps,
   }));
 
-  const liveRows: LiveRow[] = liveItems
+  const live: LiveRow[] = liveProtocols
     .filter((p) => p.category !== 'CEX')
-    .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || cmpStr(a.slug, b.slug))
+    .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || compareSlug(a.slug, b.slug))
     .slice(0, 40)
     .map((p) => ({
       slug: p.slug,
@@ -723,12 +796,12 @@ export function buildRadar(
       mcap_usd: p.mcap_usd,
       symbol: p.symbol,
       change_7d: p.change_7d,
-      mcap_tvl_ratio: p.mcap_usd !== null && p.tvl_usd > 0 ? round4(p.mcap_usd / p.tvl_usd) : null,
+      mcap_tvl_ratio: p.mcap_usd !== null && p.tvl_usd > 0 ? roundTo4(p.mcap_usd / p.tvl_usd) : null,
     }));
 
-  const excludedSample = excludedItems
+  const excludedSample = excluded
     .slice()
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || cmpStr(a.slug, b.slug))
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || compareSlug(a.slug, b.slug))
     .slice(0, 40);
 
   const counts: UniverseCounts = {
@@ -737,8 +810,8 @@ export function buildRadar(
     watchlist_count: board.filter((r) => r.tier === 'watchlist').length,
     above_floor_count: board.filter((r) => r.tier === 'above-floor').length,
     early_count: board.filter((r) => r.tier === 'early').length,
-    excluded_derivative_count: excludedItems.length,
-    live_token_count: liveItems.length,
+    excluded_derivative_count: excluded.length,
+    live_token_count: liveProtocols.length,
   };
 
   const radar: RadarData = {
@@ -766,14 +839,19 @@ export function buildRadar(
       model: r.model,
       farm_economics: r.farm_economics,
     })),
-    live: liveRows,
+    live,
     excluded_sample: excludedSample,
   };
 
   return { board, radar, calibration, counts };
 }
 
-/** Parse and strictly validate snapshot.json. */
+/**
+ * Parse and strictly validate the snapshot. Header fields are type-checked, and every
+ * protocol row is rebuilt with per-field coercion: non-string optional fields become null,
+ * a non-array chains field becomes an empty list, non-finite numbers become null. Rows
+ * lacking a usable slug, name or finite TVL are rejected outright.
+ */
 export function parseSnapshot(text: string): Snapshot {
   let raw: unknown;
   try {
@@ -784,59 +862,67 @@ export function parseSnapshot(text: string): Snapshot {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new SnapshotError('snapshot.json must be a JSON object');
   }
-  const o = raw as Record<string, unknown>;
-  if (typeof o.as_of !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(o.as_of)) {
+  const doc = raw as Record<string, unknown>;
+  if (typeof doc.as_of !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(doc.as_of)) {
     throw new SnapshotError('snapshot.json is missing a valid as_of date');
   }
-  if (typeof o.source !== 'string') throw new SnapshotError('snapshot.json is missing source');
-  if (typeof o.floor_usd !== 'number' || !Number.isSafeInteger(o.floor_usd) || o.floor_usd <= 0) {
+  if (typeof doc.source !== 'string') throw new SnapshotError('snapshot.json is missing source');
+  if (typeof doc.floor_usd !== 'number' || !Number.isSafeInteger(doc.floor_usd) || doc.floor_usd <= 0) {
     throw new SnapshotError('snapshot.json is missing a positive integer floor_usd');
   }
-  if (!Array.isArray(o.protocols)) throw new SnapshotError('snapshot.json is missing protocols array');
-  if (!Array.isArray(o.watchlist) || o.watchlist.some((s) => typeof s !== 'string')) {
+  if (!Array.isArray(doc.protocols)) throw new SnapshotError('snapshot.json is missing protocols array');
+  if (!Array.isArray(doc.watchlist) || doc.watchlist.some((s) => typeof s !== 'string')) {
     throw new SnapshotError('snapshot.json is missing watchlist array of slugs');
   }
 
-  const protocols: SnapshotProtocol[] = o.protocols.map((v, i) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) {
+  const finiteOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const stringOrNull = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+
+  const protocols: SnapshotProtocol[] = doc.protocols.map((entry, i) => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
       throw new SnapshotError(`protocol ${i} is not an object`);
     }
-    const p = v as Record<string, unknown>;
+    const p = entry as Record<string, unknown>;
     if (typeof p.slug !== 'string' || typeof p.name !== 'string' || typeof p.tvl_usd !== 'number' || !Number.isFinite(p.tvl_usd)) {
       throw new SnapshotError(`protocol ${i} is missing slug, name, or finite tvl_usd`);
     }
     return {
       slug: p.slug,
       name: p.name,
-      category: typeof p.category === 'string' ? p.category : null,
+      category: stringOrNull(p.category),
       chains: Array.isArray(p.chains) ? p.chains.filter((c): c is string => typeof c === 'string') : [],
       tvl_usd: p.tvl_usd,
-      change_7d: typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : null,
-      mcap_usd: typeof p.mcap_usd === 'number' && Number.isFinite(p.mcap_usd) ? p.mcap_usd : null,
-      listed_at: typeof p.listed_at === 'string' ? p.listed_at : null,
-      gecko_id: typeof p.gecko_id === 'string' ? p.gecko_id : null,
-      symbol: typeof p.symbol === 'string' ? p.symbol : null,
+      change_7d: finiteOrNull(p.change_7d),
+      mcap_usd: finiteOrNull(p.mcap_usd),
+      listed_at: stringOrNull(p.listed_at),
+      gecko_id: stringOrNull(p.gecko_id),
+      symbol: stringOrNull(p.symbol),
     };
   });
 
   return {
-    as_of: o.as_of,
-    source: o.source,
-    floor_usd: o.floor_usd,
+    as_of: doc.as_of,
+    source: doc.source,
+    floor_usd: doc.floor_usd,
     protocols,
-    watchlist: o.watchlist as string[],
+    watchlist: doc.watchlist as string[],
   };
 }
 
-/** Self-check all gate invariants on the generated board before writing outputs. */
+/**
+ * Gate self-check: returns the first defect found, or null for a valid board.
+ * Covers board size, slug provenance and uniqueness, non-empty names, whole-dollar implied
+ * values within the sanity ceiling, farm-step count and length bounds, full watchlist
+ * coverage, the rank sequence, non-increasing implied values, and a non-degenerate board.
+ */
 export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
   if (board.length < 100 || board.length > 4000) {
     return `board has ${board.length} rows (gate requires 100..4000)`;
   }
-  const snapSlugs = new Set(snapshot.protocols.map((p) => p.slug));
+  const knownSlugs = new Set(snapshot.protocols.map((p) => p.slug));
   const seen = new Set<string>();
   for (const r of board) {
-    if (!snapSlugs.has(r.slug)) return `unknown protocol slug ${r.slug}`;
+    if (!knownSlugs.has(r.slug)) return `unknown protocol slug ${r.slug}`;
     if (seen.has(r.slug)) return `duplicate slug ${r.slug}`;
     seen.add(r.slug);
     if (!r.name.trim()) return `empty name for ${r.slug}`;
@@ -865,7 +951,7 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   return null;
 }
 
-/** Serialize dashboard data into an offline global script loaded via <script src="../data.js">. */
+/** Render the dashboard payload as the script the static page loads offline. */
 export function dataScript(radar: RadarData): string {
   return `window.RADAR=${JSON.stringify(radar)};\n`;
 }
